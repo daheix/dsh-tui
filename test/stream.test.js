@@ -15,7 +15,7 @@ test("extractSseData：注释/心跳行无 data → 空串", () => {
 });
 
 test("parseServerRequest：合法信封解析出 payload", () => {
-	const raw = JSON.stringify({ type: "server-request", rpcId: "r-1", method: "events.mux", payload: { type: "stream/error", error: { code: "internal", message: "x" } } });
+	const raw = JSON.stringify({ type: "server-request", rpcId: "r-1", method: "remote.mux", payload: { type: "stream/error", error: { code: "internal", message: "x" } } });
 	const message = parseServerRequest(raw);
 	assert.equal(message.rpcId, "r-1");
 	assert.equal(message.payload.type, "stream/error");
@@ -51,7 +51,7 @@ function fakeWebSocket(messages, { errorMessage = null } = {}) {
 	};
 }
 
-const frameWithRpc = (rpcId, payload) => JSON.stringify({ type: "server-request", rpcId, method: "events.mux", payload });
+const frameWithRpc = (rpcId, payload) => JSON.stringify({ type: "server-request", rpcId, method: "remote.mux", payload });
 
 test("MuxStream.frames：WebSocket 逐消息 yield 信封（含 rpcId），跳过坏帧", async () => {
 	const payload1 = { type: "session/subscribed", sessionId: "s1", lastSeq: 3 };
@@ -76,7 +76,7 @@ test("MuxStream.frames：WebSocket error → transport failure", async () => {
 	const stream = new MuxStream("http://127.0.0.1:3080", { WebSocketImpl: FakeWS });
 	await assert.rejects(async () => {
 		for await (const _ of stream.frames()) { /* noop */ }
-	}, /transport failure for events\.mux: connection refused/);
+	}, /transport failure for remote\.mux: connection refused/);
 });
 
 test("MuxStream.frames：signal abort 干净终止（不抛错，供 close 后正常退出）", async () => {
