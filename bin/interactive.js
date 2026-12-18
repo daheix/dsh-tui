@@ -186,6 +186,20 @@ export async function startInteractive({ baseUrl, sessionId, preset, cwd, mode =
 		React.createElement(App, {
 			conv,
 			client,
+			onSwitchSession: async (entry) => {
+				try {
+					const next = await Session.open(client, entry.sessionId);
+					if (next.sessionId === session.sessionId) return;
+					session = next;
+					writeRecent(session.sessionId, { cwd: session.cwd, agentPreset: session.agentPreset });
+					await conv.switchSession(next);
+					conv.state.notice = `已切换会话：${next.sessionId.slice(0, 12)}`;
+					conv.emit();
+				} catch (error) {
+					conv.state.notice = `切换失败：${error.message}`;
+					conv.emit();
+				}
+			},
 			session: { sessionId: session.sessionId, agentPreset: session.agentPreset, cwd: session.cwd },
 			onCommand,
 			onExit: () => {

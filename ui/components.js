@@ -494,7 +494,7 @@ export function SubagentDock({ subagents }) {
  * @param {import("../lib/live.js").LiveConversation} props.conv
  * @param {{ session: object, onCommand: (cmd: string) => void, onExit: () => void }} props
  */
-export default function App({ conv, session, onCommand, onExit, getSession, client }) {
+export default function App({ conv, session, onCommand, onExit, getSession, client, onSwitchSession }) {
 	const [snapshot, setSnapshot] = useState(() => conv.snapshot());
 	// 默认进入 insert 模态 → 打开即能直接打字（对标 Claude Code/Codex）；ESC 回 vim normal。
 	const [vim, setVim] = useState(() => ({ ...createVim(), mode: "insert", insertFirst: true }));
@@ -504,6 +504,9 @@ export default function App({ conv, session, onCommand, onExit, getSession, clie
 	// web 对齐（2026-12-18）：左栏会话列表 + 右栏 goal 状态，惰性轮询（15s/初始）
 	const [sessionsList, setSessionsList] = useState([]);
 	const [goalInfo, setGoalInfo] = useState(null);
+	// 左栏交互（web 同构 v1）：Tab 切焦点到左栏 → j/k 移动 → Enter 切换会话
+	const [focusLeft, setFocusLeft] = useState(false);
+	const [leftCursor, setLeftCursor] = useState(0);
 	useEffect(() => {
 		if (!client) return;
 		let stopped = false;
@@ -641,6 +644,25 @@ export default function App({ conv, session, onCommand, onExit, getSession, clie
 	const hud = hudState({ view: snapshot, session: liveSession, now });
 
 	useInput((input, key) => {
+		// 左栏焦点（Tab 切入/切出）：j/k 浏览、Enter 切换会话（与 vim 键位分层：焦点内 j/k 归左栏）
+		if (input === "\t" || (key.tab)) {
+			setFocusLeft((f) => !f);
+			return;
+		}
+		if (focusLeft) {
+			if (key.upArrow || input === "k") { setLeftCursor((c) => Math.max(0, c - 1)); return; }
+			if (key.downArrow || input === "j") { setLeftCursor((c) => Math.min(Math.max(0, (sessionsList.length || 1) - 1), c + 1)); return; }
+			if (key.return && onSwitchSession && sessionsList[leftCursor]) {
+				const target = sessionsList[leftCursor];
+				conv.state.notice = `正在切换到 ${target.sessionId.slice(0, 12)}…`;
+				conv.emit();
+				onSwitchSession(target).catch((e) => { conv.state.notice = `切换失败：${e.message}`; conv.emit(); });
+				setFocusLeft(false);
+				return;
+			}
+			if (input === "l" || key.rightArrow || key.escape) { setFocusLeft(false); return; }
+			return; // 焦点内吞键，不传给输入框
+		}
 		// `?`（normal 模态）切换快捷键帮助面板（Claude Code 心智模型）。
 		if (input === "?" && vim.mode === "normal") {
 			setShowHelp((s) => !s);
@@ -998,7 +1020,7 @@ export default function App({ conv, session, onCommand, onExit, getSession, clie
 		? h(
 			Box,
 			{ flexDirection: "row", flexGrow: 1, width: "100%" },
-			h(SidebarLeft, { sessions: sessionsList, currentSessionId: (getSession ? getSession() : session)?.sessionId, goal: goalInfo }),
+			h(SidebarLeft, { sessions: sessionsList, currentSessionId: (getSession ? getSession() : session)?.sessionId, goal: goalInfo, focused: focusLeft, cursor: leftCursor }),
 			conversationColumn,
 			h(StatusPanelRight, { goal: goalInfo, snapshot })
 		)
@@ -1069,22 +1091,23 @@ export function RunningPicker({ entries, onPick, onNew, onResume, onExit }) {
  * 左侧会话栏（对标 web sidebar，2026-12-18）：running ⚡ 置顶 + goal 摘要，最近会话随后。
  * 只读展示（切换暂走 /resume /list；交互选择在 P1 迭代 2）。
  */
-export function SidebarLeft({ sessions, currentSessionId, goal }) {
+export function SidebarLeft({ sessions, currentSessionId, goal, focused = false, cursor = 0, onSelect }) {
 	const items = (sessions || []).slice(0, 12);
 	return h(
 		Box,
-		{ borderStyle: "round", borderColor: "gray", flexDirection: "column", width: 30, paddingRight: 1 },
-		h(Text, { bold: true, color: "gray" }, " 会话"),
+		{ borderStyle: "round", borderColor: focused ? "cyan" : "gray", flexDirection: "column", width: 30, paddingRight: 1 },
+		h(Text, { bold: true, color: focused ? "cyan" : "gray" }, focused ? " 会话 [Tab/Esc 退出|Enter 切换]" : " 会话"),
 		...(goal && goal.objective
 			? [h(Box, { paddingLeft: 1, flexDirection: "column" },
 				h(Text, { color: "cyan" }, `⚡ ${String(goal.objective).slice(0, 26)}…`),
 				h(Text, { dim: true }, `  goal 第${goal.roundsStarted ?? "?"}轮`))]
 			: []),
-		...items.map((s) => h(Box, { key: s.sessionId, paddingLeft: 1 },
+		...items.map((s, i) => h(Box, { key: s.sessionId, paddingLeft: 1 },
 			h(Text, {
 				color: s.sessionId === currentSessionId ? "white" : (s.running ? "cyan" : "gray"),
-				backgroundColor: s.sessionId === currentSessionId ? "#333" : undefined
-			}, `${s.running ? "⚡" : " "} ${String(s.cwd || "").split("/").pop() || "?"} · ${String(s.sessionId).slice(8, 14)}`)
+				backgroundColor: s.sessionId === currentSessionId ? "#333" : (focused && i === cursor ? "#0a5" : undefined),
+				bold: focused && i === cursor
+			}, `${focused && i === cursor ? "❯ " : "  "}${s.running ? "⚡" : " "} ${String(s.cwd || "").split("/").pop() || "?"} · ${String(s.sessionId).slice(8, 14)}`)
 		)),
 		items.length === 0 ? h(Box, { paddingLeft: 1 }, h(Text, { dim: true }, "（无会话）")) : null
 	);
