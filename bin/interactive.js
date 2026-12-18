@@ -26,10 +26,55 @@ async function initialSession(client, { sessionId, mode, preset, cwd }) {
 	return Session.create(client, { cwd, agentPreset: preset });
 }
 
-export async function startInteractive({ baseUrl, sessionId, preset, cwd, mode = "new" }) {
+
+/**
+ * 拉取「正在运行的会话 + goal」清单，经 Ink RunningPicker 让用户选择。
+ * @returns "new" | "resume" | {sessionId} | "exit"
+ */
+async function pickRunning(client, cwd) {
+	const { items } = await client.request("session.list", {});
+	const runningItems = items.filter((s) => s.running);
+	const others = items.filter((s) => !s.running && !s.blank).slice(0, 5);
+	const withGoals = await Promise.all(runningItems.map(async (s) => {
+		let goal = null;
+		try {
+			const r = await client.request("goals.get", { args: { agentId: s.sessionId } });
+			goal = (r && (r.goal || r)) || null;
+		} catch { /* 无 goal 的会话正常 */ }
+		return { sessionId: s.sessionId, cwd: s.cwd, agentPreset: s.agentPreset, running: true, goal };
+	}));
+	if (!withGoals.length) return null; // 没有在跑的 → 直接新建
+	// 与 cwd 同目录/子目录的排前
+	withGoals.sort((a, b) => (a.cwd === cwd ? -1 : b.cwd === cwd ? 1 : 0));
+	return await new Promise((resolve) => {
+		const { render } = require("ink");
+		const React = require("react");
+		const { RunningPicker } = require("../ui/components.js");
+		const app = render(React.createElement(RunningPicker, {
+			entries: withGoals,
+			onPick: (e) => { app.unmount(); resolve({ sessionId: e.sessionId }); },
+			onNew: () => { app.unmount(); resolve("new"); },
+			onResume: () => { app.unmount(); resolve("resume"); },
+			onExit: () => { app.unmount(); resolve("exit"); }
+		}));
+	});
+}
+
+export async function startInteractive({ baseUrl, sessionId, preset, cwd, mode = "auto" }) {
 	const client = new DshClient(baseUrl);
 	// 未显式给 cwd 时，用启动目录（Claude Code 心智：在工作目录启动即在其中工作）。
 	const resolvedCwd = cwd || process.cwd();
+
+	// 默认（auto）模式：先展示「正在运行的会话/goal」选择器——打开即见在跑的任务。
+	// --new/--resume/--session 显式指定时跳过选择器（保留原语义）。
+	if (mode === "auto" && !sessionId) {
+		const picked = await pickRunning(client, resolvedCwd);
+		if (picked === "exit") { console.log("已退出。"); return; }
+		if (picked === "new") { mode = "new"; }
+		else if (picked === "resume") { mode = "resume"; }
+		else if (picked && picked.sessionId) { sessionId = picked.sessionId; mode = "session"; }
+	}
+
 	let session = await initialSession(client, { sessionId, mode, preset, cwd: resolvedCwd });
 	writeRecent(session.sessionId, { cwd: session.cwd, agentPreset: session.agentPreset });
 

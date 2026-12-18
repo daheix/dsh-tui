@@ -986,3 +986,45 @@ import { sanitizeControlChars } from "../lib/safety.js";
 import { scanWorkspace } from "../lib/scan.js";
 
 const require = createRequire(import.meta.url);
+
+/**
+ * 启动选择器（2026-12-18）：打开即见正在运行的会话/goal。
+ * running 会话置顶（⚡ + goal 目标截断 + 轮次），下方新建/恢复最近/退出。
+ * 键盘：j/k 或 ↑/↓ 选择，Enter 进入，Esc/q 退出；1..9 快捷直达。
+ */
+export function RunningPicker({ entries, onPick, onNew, onResume, onExit }) {
+	const [cursor, setCursor] = useState(0);
+	const lines = entries.length;
+	useInput((input, key) => {
+		if (input === "q" || key.escape) { onExit(); return; }
+		if (key.upArrow || input === "k") { setCursor((c) => (c - 1 + lines + 2) % (lines + 2)); return; }
+		if (key.downArrow || input === "j") { setCursor((c) => (c + 1) % (lines + 2)); return; }
+		if (/^[1-9]$/.test(input)) {
+			const i = Number(input) - 1;
+			if (i < lines) onPick(entries[i]);
+			else if (i === lines) onNew();
+			return;
+		}
+		if (key.return) {
+			if (cursor < lines) onPick(entries[cursor]);
+			else if (cursor === lines) onNew();
+			else onResume();
+		}
+	});
+	return h(Box, { flexDirection: "column", paddingX: 1, marginTop: 1 },
+		h(Text, { bold: true, color: "cyan" }, "正在运行的会话 / goal（↑↓ 或 j/k 选择，Enter 进入实时视图，1 快捷新建，q 退出）"),
+		...entries.map((e, i) => h(Box, { key: e.sessionId, marginTop: i === 0 ? 1 : 0 },
+			h(Text, { color: cursor === i ? "black" : undefined, backgroundColor: cursor === i ? "cyan" : undefined },
+				`${cursor === i ? "❯ " : "  "}${e.goal ? "⚡" : "○"} ${e.running ? "running" : "idle "}  ${e.cwd || "?"}  ${e.goal ? `〔${String(e.goal.objective || "").slice(0, 56)}… 第${e.goal.roundsStarted ?? "?"}轮〕` : ""}`
+			)
+		)),
+		h(Box, { marginTop: 1 },
+			h(Text, { color: cursor === lines ? "black" : "green", backgroundColor: cursor === lines ? "green" : undefined },
+				`${cursor === lines ? "❯ " : "  "}[N] 新建会话（${process.cwd()}）`)
+		),
+		h(Box,
+			h(Text, { color: cursor === lines + 1 ? "black" : "yellow", backgroundColor: cursor === lines + 1 ? "yellow" : undefined },
+				`${cursor === lines + 1 ? "❯ " : "  "}[R] 恢复最近会话`)
+		)
+	);
+}

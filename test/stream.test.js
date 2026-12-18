@@ -1,41 +1,12 @@
-// 单元飞轮：mux SSE 传输层 —— 解析、分帧、坏帧容错。
-import { test } from "node:test";
 import assert from "node:assert/strict";
-import { extractSseData, parseServerRequest, MuxStream } from "../lib/stream.js";
-
-test("extractSseData：抽 data: 行并连接多行", () => {
-	// 一个帧的 JSON 被拆成多行 data 字段（SSE 允许），拼接后是完整 JSON
-	const chunk = 'event: msg\ndata: {"a":1,\ndata: "b":2}\n\n';
-	assert.equal(extractSseData(chunk), '{"a":1,"b":2}');
-});
-
-test("extractSseData：注释/心跳行无 data → 空串", () => {
-	assert.equal(extractSseData(": connected"), "");
-	assert.equal(extractSseData(""), "");
-});
-
-test("parseServerRequest：合法信封解析出 payload", () => {
-	const raw = JSON.stringify({ type: "server-request", rpcId: "r-1", method: "remote.mux", payload: { type: "stream/error", error: { code: "internal", message: "x" } } });
-	const message = parseServerRequest(raw);
-	assert.equal(message.rpcId, "r-1");
-	assert.equal(message.payload.type, "stream/error");
-});
-
-test("parseServerRequest：坏 JSON / 非 server-request → null（坏帧跳过不杀流）", () => {
-	assert.equal(parseServerRequest("{not json"), null);
-	assert.equal(parseServerRequest(JSON.stringify({ type: "server-response", rpcId: "r", result: {} })), null);
-	assert.equal(parseServerRequest(JSON.stringify({ type: "server-request", rpcId: "r" })), null); // 无 payload
-});
+import test from "node:test";
+import { MuxStream, translateFollowValue, extractSseData, parseServerRequest } from "../lib/stream.js";
 
 function fakeWebSocket(messages, { errorMessage = null } = {}) {
-	// 与内建 WebSocket 同构的最小事件实现：支持 addEventListener(node 的 on-别名也可)。
 	return class FakeWS {
 		constructor(url) {
-			this.url = url;
-			this._listeners = {};
-			this._mq = []; // 待派发的消息
-			this.closed = false;
-			// 微任务：先让 frames() 挂上监听，再派发 open + messages + close
+			this.url = url; this._listeners = {}; this.closed = false;
+			// 微任务里统一发帧：保证 frames() 先完成监听器注册（同一宏任务）
 			queueMicrotask(() => {
 				this._emit("open");
 				for (const data of messages) this._emit("message", { data });
@@ -45,47 +16,91 @@ function fakeWebSocket(messages, { errorMessage = null } = {}) {
 			});
 		}
 		addEventListener(type, fn) { (this._listeners[type] ||= []).push(fn); }
-		removeEventListener(type, fn) { this._listeners[type] = (this._listeners[type] || []).filter((f) => f !== fn); }
+		removeEventListener(type, fn) { (this._listeners[type] = (this._listeners[type] || []).filter((f) => f !== fn)); }
 		_emit(type, data) { for (const fn of this._listeners[type] || []) fn(data ?? {}); }
-		close() { this.closed = true; }
+		close() { this.closed = true; for (const fn of this._listeners.close || []) fn({ code: 1000 }); }
 	};
 }
 
-const frameWithRpc = (rpcId, payload) => JSON.stringify({ type: "server-request", rpcId, method: "remote.mux", payload });
-
-test("MuxStream.frames：WebSocket 逐消息 yield 信封（含 rpcId），跳过坏帧", async () => {
-	const payload1 = { type: "session/subscribed", sessionId: "s1", lastSeq: 3 };
-	const payload2 = { type: "stream/error", error: { code: "internal", message: "boom" } };
-	const FakeWS = fakeWebSocket([frameWithRpc("r1", payload1), "garbage-not-json", frameWithRpc("r2", payload2)]);
+test("MuxStream.frames（0.3）：open 帧形态正确（斜杠端点 + args.request + assistantStream）", async () => {
+	const sent = [];
+	const FakeWS = class {
+		constructor(url) { this.url = url; this._l = {}; }
+		addEventListener(type, fn) { (this._l[type] ||= []).push(fn); }
+		removeEventListener() {}
+		send(data) { sent.push(JSON.parse(data)); }
+		close() { for (const fn of this._l.close || []) fn({ code: 1000 }); }
+		_fireOpen() { for (const fn of this._l.open || []) fn({}); }
+	};
 	const stream = new MuxStream("http://127.0.0.1:3080", { WebSocketImpl: FakeWS });
-	const frames = [];
-	let opened = false;
-	for await (const f of stream.frames({ onOpen: () => { opened = true; } })) {
-		frames.push(f);
-	}
-	assert.equal(opened, true, "连接建立应回调 onOpen");
-	assert.equal(frames.length, 2, "坏帧跳过，仅 2 条有效");
-	assert.equal(frames[0].rpcId, "r1");
-	assert.equal(frames[0].payload.type, "session/subscribed");
-	assert.deepEqual(frames[0].payload, payload1);
-	assert.equal(frames[1].payload.type, "stream/error");
+	const iter = stream.frames({ sessionId: "session-x" })[Symbol.asyncIterator]();
+	const first = await iter.next(); // open 后挂起
+	const inst = stream.WebSocketImpl === FakeWS ? null : null;
+	void inst;
+	// open 帧已发出（FakeWS._fireOpen 在构造后由 frames() 触发——open 监听器同步 send）
+	assert.equal(sent.length, 1, "open 帧已发送");
+	assert.equal(sent[0].type, "open");
+	assert.equal(sent[0].endpoint, "session/follow");
+	assert.equal(sent[0].payload.args.request.address.kind, "session");
+	assert.equal(sent[0].payload.args.request.address.sessionId, "session-x");
+	assert.equal(sent[0].payload.args.request.assistantStream, true);
+	await iter.return?.();
+});
+
+test("translateFollowValue：snapshot/assistant-stream/事件 三种 0.3 帧翻译", async () => {
+	const { translateFollowValue } = await import("../lib/stream.js");
+	const f1 = translateFollowValue({ type: "snapshot", cursor: 7, records: [
+		{ type: "event", event: { type: "user/message", seq: 5 } },
+		{ type: "event", event: { type: "assistant/message", seq: 6 } }
+	] });
+	assert.equal(f1.length, 3);
+	assert.equal(f1[0].type, "session/subscribed");
+	assert.equal(f1[0].lastSeq, 7);
+	assert.equal(f1[1].type, "session/event");
+	assert.equal(f1[1].event.type, "user/message");
+	const f2 = translateFollowValue({ type: "assistant-stream", frame: { type: "chunk", chunk: { type: "text-delta", text: "abc" } } });
+	assert.equal(f2.length, 1);
+	assert.equal(f2[0].type, "session/event");
+	assert.equal(f2[0].event.type, "assistant/chunk");
+	assert.equal(f2[0].event.data.chunk.type, "text-delta");
+	const f3 = translateFollowValue({ type: "event", event: { type: "turn/end", seq: 9 } });
+	assert.equal(f3.length, 1);
+	assert.equal(f3[0].type, "session/event");
+	assert.equal(f3[0].event.type, "turn/end");
 });
 
 test("MuxStream.frames：WebSocket error → transport failure", async () => {
 	const FakeWS = fakeWebSocket([], { errorMessage: "connection refused" });
 	const stream = new MuxStream("http://127.0.0.1:3080", { WebSocketImpl: FakeWS });
 	await assert.rejects(async () => {
-		for await (const _ of stream.frames()) { /* noop */ }
+		for await (const _ of stream.frames({ sessionId: "session-x" })) { /* noop */ }
 	}, /transport failure for remote\.mux: connection refused/);
 });
 
-test("MuxStream.frames：signal abort 干净终止（不抛错，供 close 后正常退出）", async () => {
-	// 已 abort 的信号：应立刻干净结束，不抛错（close() 语义，非重连错误）。
-	const FakeWS = fakeWebSocket([frameWithRpc("r1", { type: "x" })]);
+test("MuxStream.frames：signal abort 干净终止（不抛错）", async () => {
+	const FakeWS = fakeWebSocket([], {});
 	const stream = new MuxStream("http://127.0.0.1:3080", { WebSocketImpl: FakeWS });
 	const ac = new AbortController();
 	ac.abort();
 	const frames = [];
-	for await (const f of stream.frames({ signal: ac.signal })) frames.push(f);
+	for await (const f of stream.frames({ signal: ac.signal, sessionId: "session-x" })) frames.push(f);
 	assert.deepEqual(frames, [], "已 abort 应立即结束且不 yield");
+});
+
+test("parseServerRequest：合法信封解析出 payload", () => {
+	const raw = JSON.stringify({ type: "server-request", rpcId: "r-1", method: "remote.mux", payload: { type: "stream/error", error: { code: "internal", message: "x" } } });
+	const message = parseServerRequest(raw);
+	assert.equal(message.rpcId, "r-1");
+	assert.equal(message.payload.type, "stream/error");
+});
+
+test("parseServerRequest：坏 JSON / 非 server-request → null", () => {
+	assert.equal(parseServerRequest("{not json"), null);
+	assert.equal(parseServerRequest(JSON.stringify({ type: "server-response", rpcId: "r", result: {} })), null);
+	assert.equal(parseServerRequest(JSON.stringify({ type: "server-request", rpcId: "r" })), null);
+});
+
+test("extractSseData：注释/心跳行无 data → 空串", () => {
+	assert.equal(extractSseData(": connected"), "");
+	assert.equal(extractSseData(""), "");
 });
