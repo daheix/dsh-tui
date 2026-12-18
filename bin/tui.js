@@ -175,7 +175,8 @@ async function main() {
 
 	// 无子命令：TTY → 交互 TUI；否则列出会话。
 	if (process.stdout.isTTY && process.stdin.isTTY) {
-		await startInteractive({ baseUrl, sessionId: null, mode: "new", preset: PTC_PRESET, cwd: null });
+		// auto：启动先展示「正在运行的会话/goal」选择器（--new/--resume 显式指定则跳过）
+		await startInteractive({ baseUrl, sessionId: null, mode: "auto", preset: PTC_PRESET, cwd: null });
 	} else {
 		await listSessions();
 	}

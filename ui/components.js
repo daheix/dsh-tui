@@ -494,13 +494,37 @@ export function SubagentDock({ subagents }) {
  * @param {import("../lib/live.js").LiveConversation} props.conv
  * @param {{ session: object, onCommand: (cmd: string) => void, onExit: () => void }} props
  */
-export default function App({ conv, session, onCommand, onExit, getSession }) {
+export default function App({ conv, session, onCommand, onExit, getSession, client }) {
 	const [snapshot, setSnapshot] = useState(() => conv.snapshot());
 	// 默认进入 insert 模态 → 打开即能直接打字（对标 Claude Code/Codex）；ESC 回 vim normal。
 	const [vim, setVim] = useState(() => ({ ...createVim(), mode: "insert", insertFirst: true }));
 	const [slashActive, setSlashActive] = useState(0);
 	// 让 HUD 跟随会话切换
 	const [liveSession, setLiveSession] = useState(() => (getSession ? getSession() : session));
+	// web 对齐（2026-12-18）：左栏会话列表 + 右栏 goal 状态，惰性轮询（15s/初始）
+	const [sessionsList, setSessionsList] = useState([]);
+	const [goalInfo, setGoalInfo] = useState(null);
+	useEffect(() => {
+		if (!client) return;
+		let stopped = false;
+		const poll = async () => {
+			try {
+				const { items } = await client.request("session.list", {});
+				if (stopped) return;
+				const sorted = [...items].sort((a, b) => (b.running - a.running) || ((b.updatedAt || 0) - (a.updatedAt || 0)));
+				setSessionsList(sorted.slice(0, 12));
+				const sid = (getSession ? getSession() : session)?.sessionId;
+				if (!sid) return;
+				try {
+					const r = await client.request("goals.get", { args: { agentId: sid } });
+					if (!stopped) setGoalInfo((r && (r.goal || r)) || null);
+				} catch { if (!stopped) setGoalInfo(null); }
+			} catch { /* host 暂不可达：下轮重试 */ }
+		};
+		poll();
+		const iv = setInterval(poll, 15000);
+		return () => { stopped = true; clearInterval(iv); };
+	}, [client, getSession]);
 	// Ctrl+C 双按退出计时（Claude Code 安全退出双保险）
 	const lastCtrlC = useRef(0);
 	// 自定义命令（.claude/commands/*.md）
@@ -924,9 +948,11 @@ export default function App({ conv, session, onCommand, onExit, getSession }) {
 	// scrollLines>0 则按视觉行上翻（支持单条长消息内部分页）。绝不返回空窗口。
 	const viewport = windowViewport(snapshot.messages, msgBudget, columns || 80, scrollLines);
 
-	return h(
+	// web 同构布局（2026-12-18）：宽终端三栏（左会话栏 / 中对话流 / 右状态面板），窄终端单列。
+	const threeColumn = (columns || 80) >= 110;
+	const conversationColumn = h(
 		Box,
-		{ flexDirection: "column", flexGrow: 1 },
+		{ flexDirection: "column", flexGrow: 1, minWidth: 0 },
 		// 消息区：全部消息 + 流式草稿（普通渲染，一次可见，不用 <Static> 以避免漏显）。
 		h(Box, { flexDirection: "column", flexGrow: 1, minHeight: 2 },
 			h(Banner, { hud }),
@@ -968,6 +994,16 @@ export default function App({ conv, session, onCommand, onExit, getSession }) {
 		h(HUD, { hud }),
 		h(CommandInput, { vim })
 	);
+	const mainBody = threeColumn
+		? h(
+			Box,
+			{ flexDirection: "row", flexGrow: 1, width: "100%" },
+			h(SidebarLeft, { sessions: sessionsList, currentSessionId: (getSession ? getSession() : session)?.sessionId, goal: goalInfo }),
+			conversationColumn,
+			h(StatusPanelRight, { goal: goalInfo, snapshot })
+		)
+		: conversationColumn;
+	return mainBody;
 }
 
 // slash 面板命令源：内置 + 本地 + 自定义
@@ -1025,6 +1061,62 @@ export function RunningPicker({ entries, onPick, onNew, onResume, onExit }) {
 		h(Box,
 			h(Text, { color: cursor === lines + 1 ? "black" : "yellow", backgroundColor: cursor === lines + 1 ? "yellow" : undefined },
 				`${cursor === lines + 1 ? "❯ " : "  "}[R] 恢复最近会话`)
+		)
+	);
+}
+
+/**
+ * 左侧会话栏（对标 web sidebar，2026-12-18）：running ⚡ 置顶 + goal 摘要，最近会话随后。
+ * 只读展示（切换暂走 /resume /list；交互选择在 P1 迭代 2）。
+ */
+export function SidebarLeft({ sessions, currentSessionId, goal }) {
+	const items = (sessions || []).slice(0, 12);
+	return h(
+		Box,
+		{ borderStyle: "round", borderColor: "gray", flexDirection: "column", width: 30, paddingRight: 1 },
+		h(Text, { bold: true, color: "gray" }, " 会话"),
+		...(goal && goal.objective
+			? [h(Box, { paddingLeft: 1, flexDirection: "column" },
+				h(Text, { color: "cyan" }, `⚡ ${String(goal.objective).slice(0, 26)}…`),
+				h(Text, { dim: true }, `  goal 第${goal.roundsStarted ?? "?"}轮`))]
+			: []),
+		...items.map((s) => h(Box, { key: s.sessionId, paddingLeft: 1 },
+			h(Text, {
+				color: s.sessionId === currentSessionId ? "white" : (s.running ? "cyan" : "gray"),
+				backgroundColor: s.sessionId === currentSessionId ? "#333" : undefined
+			}, `${s.running ? "⚡" : " "} ${String(s.cwd || "").split("/").pop() || "?"} · ${String(s.sessionId).slice(8, 14)}`)
+		)),
+		items.length === 0 ? h(Box, { paddingLeft: 1 }, h(Text, { dim: true }, "（无会话）")) : null
+	);
+}
+
+/**
+ * 右侧状态面板（对标 web 右 sidebar）：goal、子代理、队列、token、插件行。
+ */
+export function StatusPanelRight({ goal, snapshot }) {
+	const subs = (snapshot.subagents || []).slice(0, 6);
+	const queue = (snapshot.queue || []).slice(0, 4);
+	return h(
+		Box,
+		{ borderStyle: "round", borderColor: "gray", flexDirection: "column", width: 34, paddingLeft: 1 },
+		h(Text, { bold: true, color: "gray" }, " 状态"),
+		h(Box, { flexDirection: "column", paddingLeft: 1 },
+			h(Text, { dim: true }, "GOAL"),
+			goal && goal.objective
+				? h(Box, { flexDirection: "column" },
+					h(Text, { color: "cyan" }, String(goal.objective).slice(0, 30) + (String(goal.objective).length > 30 ? "…" : "")),
+					h(Text, { dim: true }, `阶段 ${goal.phase ?? "?"} · 第${goal.roundsStarted ?? "?"}轮`))
+				: h(Text, { dim: true }, "（无活动 goal）")
+		),
+		h(Box, { flexDirection: "column", paddingLeft: 1, marginTop: 1 },
+			h(Text, { dim: true }, `子代理 ${subs.length}${subs.length ? "" : "（无）"}`),
+			...subs.map((s) => h(Text, { key: s.sessionId, color: s.running ? "cyan" : "dim" },
+				` ${s.running ? "◐" : "◼"} ${String(s.sessionId).slice(8, 16)}`))
+		),
+		h(Box, { flexDirection: "column", paddingLeft: 1, marginTop: 1 },
+			h(Text, { dim: true }, `队列 ${queue.length}`),
+			...queue.map((q) => h(Text, { key: q.id, dim: true },
+				` ${q.placement === "steering" ? "▸" : "◷"} ${String((q.message?.content || []).filter((b) => b.type === "text").map((b) => b.text).join("")).slice(0, 24) || "(无文本)"}`))
 		)
 	);
 }

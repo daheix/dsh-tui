@@ -6,7 +6,7 @@ import React from "react";
 import { DshClient } from "../lib/client.js";
 import { Session } from "../lib/session.js";
 import { LiveConversation } from "../lib/live.js";
-import App from "../ui/components.js";
+import App, { RunningPicker } from "../ui/components.js";
 import { routeSlash } from "../lib/commands.js";
 import { loadConfig, configToRuntime } from "../lib/config.js";
 import { writeRecent } from "../lib/registry.js";
@@ -38,7 +38,7 @@ async function pickRunning(client, cwd) {
 	const withGoals = await Promise.all(runningItems.map(async (s) => {
 		let goal = null;
 		try {
-			const r = await client.request("goals.get", { args: { agentId: s.sessionId } });
+			const r = await client.requestFlat("goals.get", { agentId: s.sessionId });
 			goal = (r && (r.goal || r)) || null;
 		} catch { /* 无 goal 的会话正常 */ }
 		return { sessionId: s.sessionId, cwd: s.cwd, agentPreset: s.agentPreset, running: true, goal };
@@ -47,9 +47,6 @@ async function pickRunning(client, cwd) {
 	// 与 cwd 同目录/子目录的排前
 	withGoals.sort((a, b) => (a.cwd === cwd ? -1 : b.cwd === cwd ? 1 : 0));
 	return await new Promise((resolve) => {
-		const { render } = require("ink");
-		const React = require("react");
-		const { RunningPicker } = require("../ui/components.js");
 		const app = render(React.createElement(RunningPicker, {
 			entries: withGoals,
 			onPick: (e) => { app.unmount(); resolve({ sessionId: e.sessionId }); },
@@ -188,6 +185,7 @@ export async function startInteractive({ baseUrl, sessionId, preset, cwd, mode =
 	render(
 		React.createElement(App, {
 			conv,
+			client,
 			session: { sessionId: session.sessionId, agentPreset: session.agentPreset, cwd: session.cwd },
 			onCommand,
 			onExit: () => {
