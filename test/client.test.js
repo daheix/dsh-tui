@@ -28,15 +28,17 @@ test("request sends the ClientRequest envelope and returns the business value", 
 	const value = await client.request("session.list");
 	assert.deepEqual(value, { items: [1, 2] });
 
-	assert.equal(captured.url, "http://example.test/api/session.list");
+	// 0.3 typert gateway：点号方法 → 斜杠通道；payload 包 {args}；method=endpoint
+	assert.equal(captured.url, "http://example.test/api/session/list");
 	assert.equal(captured.options.method, "POST");
 	assert.match(captured.options.headers["content-type"], /application\/json/);
 
 	const envelope = JSON.parse(captured.options.body);
 	assert.equal(envelope.type, "client-request");
-	assert.equal(envelope.method, "session.list");
+	assert.equal(envelope.method, "session/list");
 	assert.match(envelope.rpcId, /^rpc-/);
-	assert.deepEqual(envelope.payload, {});
+	// 首试内层字段为 args；typert descriptor 的实际字段名（request/_request）由自适应重试解析
+	assert.deepEqual(envelope.payload, { args: { args: {} } });
 });
 
 test("request throws a structured error on business failure", async () => {

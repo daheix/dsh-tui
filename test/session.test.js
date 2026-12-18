@@ -82,13 +82,13 @@ class FakeHost {
 	}
 }
 
-test("Session.create 默认走 PTC 模式（agentPreset=code）并透传 cwd", async () => {
+test("Session.create 默认走 PTC 模式（agentPreset=ptc，0.3 清单）并透传 cwd", async () => {
 	const host = new FakeHost();
 	const session = await Session.create(host, { cwd: "C:\\work" });
 	assert.equal(session.sessionId, "session-fake");
 	assert.equal(session.agentPreset, PTC_PRESET);
 	const createCall = host.requestLog.find((r) => r.method === "session.create");
-	assert.equal(createCall.payload.agentPreset, "code");
+	assert.equal(createCall.payload.agentPreset, "ptc");
 	assert.equal(createCall.payload.cwd, "C:\\work");
 });
 
